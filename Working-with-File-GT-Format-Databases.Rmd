@@ -1,0 +1,97 @@
+---
+output: github_document
+date: "`r format(Sys.time(), '%B %d, %Y')`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = "../")
+library(VariantAnnotation)
+library(tidyverse)
+library(dbplyr)
+```
+
+### Load Packages
+```{r fake-load, eval FALSE}
+library(VariantAnnotation)
+library(tidyverse)
+library(dbplyr)
+```
+
+### Connect to the toy database
+```{r}
+con <- DBI::dbConnect(RSQLite::SQLite(), 'toy-data/file-genos/file-gt.db')
+```
+
+The main complicating factor of a File GT database is how genotypes must be read in.
+
+**Please read through the [[Working with Table GT Format Databases]] tutorial first if you are not already familiar with [dbplyr](https://dbplyr.tidyverse.org)**
+
+Let's look at Example 1 from [[Working with Table GT Format Databases]] in the context of a File GT database. This is what the `variant_info` table looks like in a File GT database.
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id) %>%
+  inner_join(tbl(con, 'variant_info'), by = 'variant_id') %>%
+  filter(af > 0.01 & af < 0.99) %>%
+  select(variant_id:alt, geno)
+```
+
+The most efficient way to read in the genotypes for a set of variants of interest is to `lapply()`/`map()` over the `geno` column of the `variant_impact` table:
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id) %>%
+  inner_join(tbl(con, 'variant_info'), by = 'variant_id') %>%
+  filter(af > 0.01 & af < 0.99) %>%
+  select(geno) %>%
+  collect() %>%
+  mutate(geno = map(geno, read_rds)) %>%
+  unnest(geno)
+```
+
+Note that in the case of a File GT database, you will always need to `collect()` your `geno`s/`variant_id`s before iterating over them. This can add memory overhead compared to a Table GT database. 
+
+```{r}
+set.seed(1099015)
+phenos <- tbl(con, 'samples') %>%
+  collect() %>%
+  transmute(sample = value, 
+            phenotype = sample(0:1, n(), replace = TRUE))
+```
+
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+library(microbenchmark)
+
+file_gt_table_glm <- microbenchmark({
+  tbl(con, 'variant_impact') %>%
+  filter(gene != "") %>%
+  select(gene, variant_id) %>%
+  distinct() %>%
+  inner_join(tbl(con, 'variant_info')) %>%
+  select(gene, geno) %>%
+  collect() %>%
+  group_by(gene) %>%
+  summarize(
+    model = list(
+      map(geno, read_rds) %>%
+        bind_rows() %>%
+        pivot_wider(id_cols = sample, names_from = variant_id, values_from = gt) %>%
+        inner_join(phenos, by = 'sample') %>%
+        {glm(phenotype ~ . - sample, family = 'binomial', data = .)}
+    ), 
+    model_summary = map(model, broom::glance)
+  )
+}, times = 10)
+```
+
+```{r}
+summary(file_gt_table_glm$time/1e9)
+```
+
+Note that this is somewhere in-between the speed of the two examples in [[Working with Table GT Format Databases]]. 
+
+## Always disconnect when done working with the database!
+```{r}
+DBI::dbDisconnect(con)
+```

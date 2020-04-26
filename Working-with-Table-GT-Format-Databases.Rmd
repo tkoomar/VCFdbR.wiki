@@ -1,0 +1,311 @@
+---
+output: github_document
+date: "`r format(Sys.time(), '%B %d, %Y')`"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+knitr::opts_knit$set(root.dir = "../")
+library(VariantAnnotation)
+library(tidyverse)
+library(dbplyr)
+```
+
+### Load Packages
+```{r fake-load, eval FALSE}
+library(VariantAnnotation)
+library(tidyverse)
+library(dbplyr)
+```
+
+### Connect to the toy database
+```{r}
+con <- DBI::dbConnect(RSQLite::SQLite(), 'toy-data/table-genos/table-gt.db')
+```
+
+# Example 1: identify variants with a particular `consequence`
+
+`filter()` is primary tool for identifying variants of interest. Let's say we want to investigate variants in regulatory regions:
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant") 
+```
+
+We need to get a non-redundant list of the variant IDs
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id)
+```
+
+Now, let's say we want to make sure the variants are relatively common in our cohort (minor allele is more than 1%). We can do this by cross-referencing these variant IDs with the `variant_info` table via an `inner_join()`:
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id) %>%
+  inner_join(tbl(con, 'variant_info'), by = 'variant_id') %>%
+  filter(af > 0.01 & af < 0.99)
+```
+
+
+### Plot data from an INFO column
+
+In this case, from population-specific alternate allele frequencies: 
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id) %>%
+  inner_join(tbl(con, 'variant_info'), by = 'variant_id') %>%
+  filter(af > 0.01 & af < 0.99) %>%
+  select(chr, start, ref, alt, ends_with("_af")) %>%
+  collect() %>%
+  mutate(id = str_c(chr, start, ref, alt, sep = ":")) %>%
+  pivot_longer(cols = ends_with("_af"), names_to = "population") %>%
+  ggplot(aes(x = population, y = value, fill = population)) + 
+  geom_col() + 
+  facet_wrap(~id) + 
+  theme_minimal() + 
+  scale_fill_brewer(palette = 'Set2', guide = 'none') + 
+  scale_x_discrete(guide = guide_axis(n.dodge = 2))
+```
+
+### Pull in Genotypes
+
+This is again achieved with the help of `inner_join()`.
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id) %>%
+  inner_join(tbl(con, 'variant_info'), by = 'variant_id') %>%
+  filter(af > 0.01 & af < 0.99) %>%
+  select(variant_id) %>%
+  inner_join(tbl(con, 'variant_geno'), by = 'variant_id')
+```
+
+ **Note** that is important to first `select(variant_id)` so that you do not create a massive table including all of the `variant_info` columns. If you want to merge genotypes with annotations, it is recommended to `pivot_wider()` first:
+ 
+### Making Genotypes "Wide"
+
+```{r}
+tbl(con, 'variant_impact') %>%
+  filter(consequence == "regulatory_region_variant")  %>%
+  distinct(variant_id) %>%
+  inner_join(tbl(con, 'variant_info'), by = 'variant_id') %>%
+  filter(af > 0.01 & af < 0.99) %>%
+  select(variant_id) %>%
+  inner_join(tbl(con, 'variant_geno'), by = 'variant_id') %>%
+  collect() %>%
+  pivot_wider(id_cols = variant_id, 
+              names_from = sample, 
+              values_from = gt)
+```
+
+# Example 2: Getting the genotypes in each gene
+
+To do this, it is helpful to first identify all of the variants in each gene on the `variant_impact` table:
+```{r}
+genes <- tbl(con, 'variant_impact') %>%
+  filter(gene != "") %>%
+  select(gene, variant_id) %>%
+  distinct() %>%
+  collect()
+
+head(genes)
+```
+
+Let's generate some random phenotypes to do a simple test against. . . 
+```{r}
+set.seed(1099015)
+phenos <- tbl(con, 'samples') %>%
+  collect() %>%
+  transmute(sample = value, 
+            phenotype = sample(0:1, n(), replace = TRUE))
+
+head(phenos)
+```
+
+We can then pull in the genotypes for the variants in each table
+```{r}
+gene_genos <- genes %>%
+  nest(variants = variant_id) %>%
+  mutate(
+    genos = map(variants, function(.x){
+      v <- .x$variant_id
+      tbl(con, 'variant_geno') %>%
+        filter(variant_id %in% v) %>%
+        collect() %>%
+        pivot_wider(id_cols = sample, names_from = variant_id, values_from = gt) 
+    })
+  )
+
+gene_genos
+gene_genos$genos[[1]][1:3, 1:5]
+```
+
+Pulling the genotypes in from the database (with `collect()`) could quickly fill up memory, however. It is more efficient to run whatever operation you want on the genotypes as part of the `map()` function and just capture the output. 
+
+In this case, let's do a simple logistic regression on our random phenotype.  
+```{r}
+genes_glm <- genes %>%
+  group_by(gene) %>%
+  transmute(v = variant_id) %>%
+  summarize(
+    model = list(
+      tbl(con, 'variant_geno') %>%
+        filter(variant_id %in% v) %>%
+        collect() %>%
+        pivot_wider(id_cols = sample, names_from = variant_id, values_from = gt) %>%
+        inner_join(phenos, by = 'sample') %>%
+        {glm(phenotype ~ . - sample, family = 'binomial', data = .)}
+    ), 
+    model_summary = map(model, broom::glance)
+  )
+
+genes_glm %>%
+  unnest( model_summary)
+```
+
+## A final **important** note
+
+You may have noticed in the above code we had to change the name of the `variant_id` column to `v`:
+```{r, eval = FALSE}
+transmute(v = variant_id)
+```
+
+This was largely to remove ambiguity, for when we later filter the genotypes to only include those in the gene of interest with:
+```{r, eval = FALSE}
+tbl(con, 'variant_geno') %>%
+  filter(variant_id %in% v)
+```
+
+However, why couldn't we use the trick from Example 1 and use `inner_join()`, rather than `filter()`, like so: 
+```{r, eval = FALSE}
+inner_join(., tbl(con, 'variant_geno') )
+```
+
+One important thing to keep in mind with the above -- and all operations -- on SQLite databases is if the data you are working with is local (in memory) or remote (in the database). A lot of operations automatically occur without actually pulling data into memory. This this particular case, the `genes` object was in memory 
+
+Here's a simple example of how this can go wrong:
+```{r}
+common_alt_remote <- tbl(con, 'variant_info') %>% 
+  filter(af > 0.5)
+
+common_alt_local <- tbl(con, 'variant_info') %>% 
+  filter(af > 0.5) %>%
+  collect()
+```
+
+By using, `collect()` we have pulled `common_alt_local` into memory. You can see that it is slightly larger than `common_alt_remote`. If it selected more rows, this difference would be substantial.  
+```{r}
+object.size(common_alt_local)
+
+object.size(common_alt_remote)
+```
+
+Also note that, we get an error if we try to join `common_alt_local` with `variant_impact`: 
+```{r, error=TRUE}
+common_alt_local %>%
+  inner_join(tbl(con, 'variant_impact'))
+```
+But not if we join with `common_alt_remote`
+```{r}
+common_alt_remote %>%
+  inner_join(tbl(con, 'variant_impact'), by = 'variant_id')
+```
+
+If you're frequently having trouble with such errors, read over the documentation of [dbplyr](https://dbplyr.tidyverse.org) in detail. 
+
+How might we do Example 2 keeping data out of memory longer?
+```{r}
+genes_remote <- tbl(con, 'variant_impact') %>%
+  filter(gene != "") %>%
+  select(gene, variant_id) %>%
+  distinct()  
+
+genes_remote_glm <- genes_remote %>%
+  select(gene) %>%
+  distinct() %>%
+  collect() %>%
+  mutate(
+    model = map(gene, function(.x){
+      genes_remote %>%
+        filter(gene %in% .x) %>%
+        inner_join(tbl(con, 'variant_geno'), by = 'variant_id') %>%
+        collect() %>%
+        pivot_wider(id_cols = sample, names_from = variant_id, values_from = gt) %>%
+        inner_join(phenos, by = 'sample') %>%
+        {glm(phenotype ~ . - sample, family = 'binomial', data = .)}
+                }), 
+    model_summary = map(model, broom::glance)
+  )
+
+genes_remote_glm %>%
+  unnest(model_summary)
+```
+
+And now for the ultimate question: which way is faster?
+```{r, results = 'hide', message = FALSE, warning = FALSE}
+library(microbenchmark)
+
+collect_sooner <- microbenchmark({
+  tbl(con, 'variant_impact') %>%
+  filter(gene != "") %>%
+  select(gene, variant_id) %>%
+  distinct() %>%
+  collect() %>%
+  group_by(gene) %>%
+  transmute(v = variant_id) %>%
+  summarize(
+    model = list(
+      tbl(con, 'variant_geno') %>%
+        filter(variant_id %in% v) %>%
+        collect() %>%
+        pivot_wider(id_cols = sample, names_from = variant_id, values_from = gt) %>%
+        inner_join(phenos, by = 'sample') %>%
+        {glm(phenotype ~ . - sample, family = 'binomial', data = .)}
+    ), 
+    model_summary = map(model, broom::glance)
+  )
+}, times = 10)
+
+collect_later <- microbenchmark({
+  genes_remote <- tbl(con, 'variant_impact') %>%
+  filter(gene != "") %>%
+  select(gene, variant_id) %>%
+  distinct()  
+
+genes_remote_glm <- genes_remote %>%
+  select(gene) %>%
+  distinct() %>%
+  collect() %>%
+  mutate(
+    model = map(gene, function(.x){
+      genes_remote %>%
+        filter(gene %in% .x) %>%
+        inner_join(tbl(con, 'variant_geno'), by = 'variant_id') %>%
+        collect() %>%
+        pivot_wider(id_cols = sample, names_from = variant_id, values_from = gt) %>%
+        inner_join(phenos, by = 'sample') %>%
+        {glm(phenotype ~ . - sample, family = 'binomial', data = .)}
+                }), 
+    model_summary = map(model, broom::glance)
+  )
+}, times = 10)
+```
+
+**Collecting Sooner**
+```{r}
+summary(collect_sooner$time/1e9)
+```
+
+**Collecting Latter**
+```{r}
+summary(collect_later$time/1e9)
+```
+
+Clearly collecting later is faster, and with more data the effect would likely be larger. In general, if an operation seems like it is taking longer than it should, the best solution (other than checking that you have an index for each column that is used in a `filter()`) is to find a way to postpone reading data into memory for as long as possible.  
+
+## Always disconnect when done working with the database!
+```{r}
+DBI::dbDisconnect(con)
+```

@@ -21,8 +21,8 @@ be read in.
 tutorial first if you are not already familiar with
 [dbplyr](https://dbplyr.tidyverse.org)**
 
-Let’s look at Example 1 from \[\[Working with Table GT Format
-Databases\]\] in the context of a File GT database. This is what the
+Let’s look at Example 1 from \[\[Working with Table GT Format Databases\]\]
+ in the context of a File GT database. This is what the
 `variant_info` table looks like in a File GT database.
 
 ``` r

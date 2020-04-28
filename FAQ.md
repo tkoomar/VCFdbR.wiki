@@ -2,7 +2,7 @@
 Any data that is expressed in a properly formatted VCF should work, regardless of genome or build. 
 
 ### Why do you support VEP annotations but not [insert my favorite annotation engine here]?
-Frankly, because I only use VEP. If there is significant demand for SNPeff annotations or be supported as well, this functionality could be added
+Frankly, because we only use VEP. If there is significant demand for SNPeff annotations or be supported as well, this functionality could be added
 
 ### Why not deploy VCFdbR as a package?
 
